@@ -76,5 +76,70 @@ class AdapterTests(unittest.TestCase):
         self.assertAlmostEqual(m["brier"], (2 * .95**2 + .25) / 3)
 
 
+    def test_audit_dry_run_is_offline_and_labels_stay_local(self):
+        argv = ["jev.py", "--queue", "address", "--split", "stress", "--limit", "20"]
+        text = io.StringIO()
+        with patch("sys.argv", argv), patch.object(jev, "send") as send, redirect_stdout(text):
+            jev.main()
+            send.assert_not_called()
+        header, body = text.getvalue().splitlines()
+        self.assertIn("20 proposed requests | 0 sent | no Jev metrics", header)
+        for record in json.loads(body)["state"].values():
+            self.assertEqual(set(record), {"name", "address", "phone"})
+
+    def test_audit_compares_the_same_pairs_with_strict_cutoffs(self):
+        rows = [
+            dict(pair_id="x", model="fixture", truth=False, jev=.49, local=.95,
+                 addresses_match=False, usage=dict(input_tokens=20, output_tokens=2), elapsed_s=.1),
+            dict(pair_id="y", model="fixture", truth=True, jev=.5, local=.94,
+                 addresses_match=True, usage=dict(input_tokens=50, output_tokens=3), elapsed_s=.7),
+        ]
+        s = jev.summarize(rows, "uniform", (2., 4.))
+        self.assertEqual(s["jev"]["pairs"], s["local"]["pairs"])
+        self.assertEqual(s["same_pairs"]["jev_below_050"], dict(
+            flagged=1, wrong_links_flagged=1, correct_links_flagged=0, wrong_links_left=0))
+        self.assertEqual(s["same_pairs"]["no_address_agreement"], s["same_pairs"]["jev_below_050"])
+        self.assertEqual(s["same_pairs"]["local_below_095"], dict(
+            flagged=1, wrong_links_flagged=0, correct_links_flagged=1, wrong_links_left=1))
+        self.assertAlmostEqual(s["estimated_usd"], 160 / 1_000_000)
+        self.assertAlmostEqual(s["mean_s"], .4)
+        self.assertEqual(s["p95_s"], .7)
+        self.assertEqual(s, jev.summarize(rows[::-1], "uniform", (2., 4.)))
+        review = jev.summarize(rows, "review", (None, None))
+        self.assertNotIn("same_pairs", review)
+        self.assertIsNone(review["estimated_usd"])
+        for bad in ([], rows[:1] * 2, [rows[0], dict(rows[1], elapsed_s=float("nan"))]):
+            with self.assertRaises(ValueError):
+                jev.summarize(bad, "score", (None, None))
+
+    def test_partial_or_nonfinite_pricing_never_starts(self):
+        with patch.object(jev, "send") as send, redirect_stderr(io.StringIO()):
+            for rates in (["2"], ["0", "--output-per-million", "nan"],
+                          ["-1", "--output-per-million", "0"]):
+                argv = ["jev.py", "--live", "--limit", "2", "--input-per-million", *rates]
+                with patch("sys.argv", argv), self.assertRaises(SystemExit):
+                    jev.main()
+            send.assert_not_called()
+
+    def test_complete_audit_log_with_stubbed_calls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "audit.jsonl"
+            argv = ["jev.py", "--live", "--limit", "2", "--out", str(path),
+                    "--queue", "score", "--seed", "22", "--split", "stress"]
+            answers = [jev.decode(response(p)) for p in (.2, .9)]
+            with patch("sys.argv", argv), patch.dict(os.environ, {"TYPESAFE_API_KEY": "fixture-only"}), \
+                    patch.object(jev, "send", side_effect=answers) as send, redirect_stdout(io.StringIO()):
+                jev.main()
+            self.assertEqual(send.call_count, 2)
+            raw = path.read_text()
+            self.assertNotIn("fixture-only", raw)
+            start, first, second, summary = map(json.loads, raw.splitlines())
+            self.assertEqual((start["audit_seed"], summary["queue"], summary["type"]),
+                             (22, "score", "complete"))
+            self.assertEqual((summary["input_tokens"], summary["output_tokens"]), (84, 2))
+            self.assertNotEqual(first["pair_id"], second["pair_id"])
+            self.assertEqual(summary["same_pairs"]["jev_below_050"]["flagged"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
