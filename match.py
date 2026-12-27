@@ -39,16 +39,30 @@ COUNTS = {"train": 260, "validation": 140, "test": 160, "stress": 160}
 LIMIT = 12
 
 
-def families():
+@lru_cache(maxsize=1)
+def _names():
     names = list(map("".join, itertools.product("碧響風宙紅暁蒼虹月星", "浜野島森波丘橋路港台", "舎工社堂庫屋園房庵船")))
     Random(118).shuffle(names)
-    it = iter(names)
+    return tuple(names)
+
+
+def families():
+    it = iter(_names())
     return {key: tuple(itertools.islice(it, n)) for key, n in COUNTS.items()}
 
 
-def synthetic(split):
+def synthetic(split, *, repeat_seed=None):
     """Four known sites per family, plus one unlisted site that resembles them."""
-    rng = Random(661 + tuple(COUNTS).index(split))
+    if repeat_seed is None:
+        names = families()[split]
+        rng = Random(661 + tuple(COUNTS).index(split))
+    else:
+        # Two disjoint pools from the unused tail, each reused across seeds.
+        if split not in ("test", "stress"):
+            raise ValueError("Repeats are evaluation only")
+        start = sum(COUNTS.values()) + (140 if split == "stress" else 0)
+        names = _names()[start:start + 140]
+        rng = Random(repeat_seed)
     stress = split == "stress"
     master, cases = [], []
     towns = ["架空" + a + b + "市" for a in "川水雲山陸" for b in "浜野丘港台"]
@@ -63,7 +77,7 @@ def synthetic(split):
         i = rng.randrange(len(s))
         return s[:i] + rng.choice("亜井多手月") + s[i + 1:]
 
-    for family in families()[split]:
+    for family in names:
         company = family + rng.choice(["ロジ", "運送", "商会", "物流"])
         town, switch = rng.choice(towns), number()
         labels = rng.sample(sites, 5)
@@ -129,28 +143,31 @@ def bigrams(text):
     return {text[i:i + 2] for i in range(len(text) - 1)}
 
 
-def blocks(x):
+def blocks(x, *, full_address=True):
     keys = {("name", k) for k in bigrams(x.name)}
     if x.phone:
         keys.add(("phone", x.phone))
     if x.address:
         keys.add(("street", x.address.split("-")[0]))
+        if full_address:
+            keys.add(("address_full", x.address))
     return keys
 
 
 class Index:
     """Posting lists, capped by block frequency and ranked by inverse frequency."""
 
-    def __init__(self, master):
+    def __init__(self, master, *, full_address=True):
+        self.full_address = full_address
         self.rows = tuple(map(normalize, master))
         self.postings = defaultdict(list)
         for i, row in enumerate(self.rows):
-            for k in blocks(row):
+            for k in blocks(row, full_address=full_address):
                 self.postings[k].append(i)
 
     def shortlist(self, query):
         scores = Counter()
-        for key in sorted(blocks(query)):
+        for key in sorted(blocks(query, full_address=self.full_address)):
             ids = self.postings.get(key, ())
             if len(ids) > 40:
                 continue
@@ -171,8 +188,8 @@ def features(query, candidate):
     return [1., *out]
 
 
-def candidates(data):
-    index = Index(data.master)
+def candidates(data, *, full_address=True):
+    index = Index(data.master, full_address=full_address)
     for case in data.cases:
         row = normalize(case.query)
         yield [(i, features(row, index.rows[i])) for i in index.shortlist(row)]
@@ -182,9 +199,10 @@ def sigmoid(z):
     return 1 / (1 + np.exp(-np.clip(z, -40., 40.)))
 
 
-def fit(train):
+def fit(train, *, full_address=True):
     """L2 logistic regression over blocked pairs, including same-parent negatives."""
-    pairs = [(x, int(i == case.gold)) for case, group in zip(train.cases, candidates(train))
+    groups = candidates(train, full_address=full_address)
+    pairs = [(x, int(i == case.gold)) for case, group in zip(train.cases, groups, strict=True)
              for i, x in group]
     x, y = (np.asarray(a, dtype=float) for a in zip(*pairs))
     coef = np.zeros(x.shape[1])
@@ -206,9 +224,9 @@ class Ranking:
     margin: float
 
 
-def rank(data, coef):
+def rank(data, coef, *, full_address=True):
     result = []
-    for group in candidates(data):
+    for group in candidates(data, full_address=full_address):
         if not group:
             result.append(Ranking((), 0., 0.))
             continue
@@ -235,9 +253,34 @@ def decide(ranking, policy):
     return "review"
 
 
-def outcomes(data, rankings, policy):
-    for case, r in zip(data.cases, rankings, strict=True):
-        action = decide(r, policy)
+def route(data, rankings, policy, *, conservative=False):
+    """Use only information visible at decision time. Defer uncertain rejections too."""
+    for case, row in zip(data.cases, rankings, strict=True):
+        action = decide(row, policy)
+        if conservative:
+            address = normalize(case.query).address
+            if (action != "link" or not address
+                    or address != normalize(data.master[row.ids[0]]).address):
+                action = "review"
+        yield action
+
+
+def use_conservative(data):
+    """Exploratory batch rule. More than 40% missing after normalization."""
+    if not data.cases:
+        raise ValueError("Empty batch")
+    missing = sum(not normalize(c.query).address for c in data.cases)
+    return missing * 5 > len(data.cases) * 2
+
+
+def route_batch(data, rankings, policy):
+    """Experimental policy for an incoming batch. Does not consume gold labels."""
+    return route(data, rankings, policy, conservative=use_conservative(data))
+
+
+def outcomes(data, rankings, policy, *, conservative=False):
+    actions = route(data, rankings, policy, conservative=conservative)
+    for case, r, action in zip(data.cases, rankings, actions, strict=True):
         if action == "review":
             yield "review"
         elif action == "reject":
@@ -272,9 +315,9 @@ def exact(data):
     return rows, Policy(.5, .5, .1)
 
 
-def measure(data, rows, policy):
-    actions = Counter(decide(r, policy) for r in rows)
-    results = list(outcomes(data, rows, policy))
+def measure(data, rows, policy, *, conservative=False):
+    actions = Counter(route(data, rows, policy, conservative=conservative))
+    results = list(outcomes(data, rows, policy, conservative=conservative))
     links = actions["link"]
     wrong = results.count("wrong")
     known = [(c.gold, r.ids) for c, r in zip(data.cases, rows) if c.gold is not None]
@@ -297,11 +340,11 @@ def cost_interval(data, deltas):
     return np.quantile(samples.sum(axis=1) / len(data.cases), [.025, .975]).round(4).tolist()
 
 
-@lru_cache(maxsize=1)
-def pipeline():
-    coef = fit(synthetic("train"))
+@lru_cache(maxsize=2)
+def pipeline(*, full_address=True):
+    coef = fit(synthetic("train"), full_address=full_address)
     val = synthetic("validation")
-    rows = rank(val, coef)
+    rows = rank(val, coef, full_address=full_address)
     return coef, tune(val, rows, False), tune(val, rows)
 
 
@@ -337,10 +380,115 @@ def review_pairs(split="test", limit=20):
     data, rows, policy = _sample_input(split, limit)
     ids = [i for i, r in enumerate(rows) if decide(r, policy) == "review"]
     Random(3007).shuffle(ids)
+    return _pairs(split, data, rows, ids[:limit])
+
+
+def _pairs(split, data, rows, ids):
     return [dict(pair_id=f"{split}-{i:04d}", query=asdict(data.cases[i].query),
                  candidate=asdict(data.master[rows[i].ids[0]]), score=rows[i].score,
                  margin=rows[i].margin, truth=rows[i].ids[0] == data.cases[i].gold)
-            for i in ids[:limit]]
+            for i in ids]
+
+
+def audit_groups(data, rows, policy, strategy):
+    """Return ordered groups of equally eligible pre-guard links, without labels."""
+    if strategy not in ("uniform", "score", "address"):
+        raise ValueError("Unknown audit strategy")
+    groups = defaultdict(list)
+    for i, (case, row) in enumerate(zip(data.cases, rows, strict=True)):
+        if decide(row, policy) != "link":
+            continue
+        key = 0
+        if strategy == "score":
+            key = row.score  # Lower scores come first.
+        elif strategy == "address":
+            key = bool(normalize(case.query).address)  # Missing first.
+        groups[key].append(i)
+    return [groups[k] for k in sorted(groups)]
+
+
+def audit_pairs(split="test", limit=20, strategy="uniform", seed=3007):
+    """Draw without replacement, randomly breaking ties within each group."""
+    data, rows, policy = _sample_input(split, limit)
+    groups = audit_groups(data, rows, policy, strategy)
+    rng = Random(seed)
+    for ids in groups:
+        rng.shuffle(ids)
+    sample = list(itertools.islice(itertools.chain.from_iterable(groups), limit))
+    return _pairs(split, data, rows, sample)
+
+
+def audit_exposure(data, rows, policy, budget=20):
+    """Expected wrong links selected under a fixed budget, before external inference."""
+    actions = list(route(data, rows, policy))
+    ids = [i for i, a in enumerate(actions) if a == "link"]
+    if type(budget) is not int or not 0 < budget <= len(ids):
+        raise ValueError("Budget must fit the auto-linked queue")
+    missing = {i for i in ids if not normalize(data.cases[i].query).address}
+    wrong = {i for i in ids if rows[i].ids[0] != data.cases[i].gold}
+    result = dict(approved=len(ids), wrong=len(wrong), missing=len(missing),
+                  in_missing=len(wrong & missing), budget=budget)
+    for strategy in ("uniform", "address", "score"):
+        remaining, expected = budget, 0.
+        for group in audit_groups(data, rows, policy, strategy):
+            # A random subset of k out of n includes each member with probability k/n.
+            k = min(remaining, len(group))
+            expected += k * len(wrong.intersection(group)) / len(group)
+            remaining -= k
+            if remaining == 0:
+                break
+        result[strategy] = expected
+    return result
+
+
+def street_test(n):
+    """Each of n sites appears exactly once. Only the building number differs."""
+    if type(n) is not int or n < 1:
+        raise ValueError("Invalid street size")
+    master = tuple(Record("株式会社星丘商会", f"架空山野市仮町1-{i}-3", "") for i in range(1, n+1))
+
+    def hits(full_address):
+        index = Index(master, full_address=full_address)
+        return sum(i in index.shortlist(q) for i, q in enumerate(index.rows))
+
+    return [n, hits(False), hits(True)]
+
+
+def policy_results(data, rows, policy):
+    active = use_conservative(data)
+    current = measure(data, rows, policy)
+    guard = measure(data, rows, policy, conservative=True)
+    return dict(current=current, guard=guard, guard_active=active,
+                switched=guard if active else current,
+                empty=sum(not normalize(c.query).address for c in data.cases))
+
+
+def experiments():
+    """Separate the candidate, batch and monitoring experiments."""
+    coef, _, rule = pipeline()
+    original, _, old_rule = pipeline(full_address=False)
+    groups, queue = {}, {}
+    for split in ("test", "stress"):
+        data = synthetic(split)
+        rows = rank(data, coef)
+        snapshot = policy_results(data, rows, rule)
+        snapshot["legacy"] = measure(data, rank(data, original, full_address=False), old_rule)
+        if split == "stress":
+            queue["snapshot"] = audit_exposure(data, rows, rule)
+        groups[split] = dict(snapshot=snapshot, repeats=[])
+        # The two experiments use separate seeds on the same 140 held-out names.
+        for seed in range(2000, 2020):
+            batch = synthetic(split, repeat_seed=seed)
+            stats = policy_results(batch, rank(batch, coef), rule)
+            historical = rank(batch, original, full_address=False)
+            stats["legacy"] = measure(batch, historical, old_rule)
+            groups[split]["repeats"].append(dict(seed=seed, **stats))
+        queue[split] = []
+        for seed in range(3100, 3120):
+            batch = synthetic(split, repeat_seed=seed)
+            stats = audit_exposure(batch, rank(batch, coef), rule)
+            queue[split].append(dict(seed=seed, **stats))
+    return dict(groups=groups, queue=queue, curves=[street_test(i) for i in range(1, 61)])
 
 
 def examples(split="test", limit=2):
@@ -368,6 +516,7 @@ if __name__ == "__main__":
     _, simple, policy = pipeline()
     report = dict(score_policy=asdict(simple), margin_policy=asdict(policy),
                   validation=benchmark("validation"), test=benchmark("test"), stress=benchmark("stress"))
+    report["experiments"] = experiments()
     if args.examples:
         report["examples"] = {s: examples(s, args.examples) for s in ("test", "stress")}
     print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
