@@ -107,5 +107,89 @@ class Study(unittest.TestCase):
             m.review_pairs(limit=-1)
 
 
+    def test_full_address_recovers_building_beyond_the_common_key_cap(self):
+        for n, expected in [(12, 12), (40, 12), (41, 0), (60, 0)]:
+            self.assertEqual(m.street_test(n), [n, expected, n])
+        # One address listing by itself is a retrieval event, not a decision.
+        site = m.Record("", "架空山野市仮町１丁目４番３号", "")
+        q = m.Record("", "架空山野市仮町1-4-3", "")
+        index = m.Index([site] * 41)
+        self.assertFalse(index.shortlist(m.normalize(q)))
+        self.assertEqual(m.blocks(m.normalize(site)), m.blocks(q))
+
+    def test_batch_gate_uses_strict_cutoff_and_no_labels(self):
+        empty = m.Record("", "　", "")
+        named = m.Record("会社", "架空山野市仮町1-4-3", "")
+        def batch(n):
+            queries = [empty] * n + [named] * (5 - n)
+            return m.Data((named,), tuple(m.Case(q, None, "x") for q in queries))
+        self.assertFalse(m.use_conservative(batch(2)))
+        self.assertTrue(m.use_conservative(batch(3)))
+        with self.assertRaises(ValueError):
+            m.use_conservative(m.Data((), ()))
+        data = batch(3)
+        rows = [m.Ranking((0,), .99, .8)] * 4 + [m.Ranking((), 0., 0.)]
+        acts = list(m.route(data, rows, self.policy, conservative=True))
+        self.assertEqual(acts, ["review"] * 3 + ["link", "review"])
+        self.assertEqual(list(m.route_batch(data, rows, self.policy)), acts)
+        self.assertEqual(list(m.route_batch(batch(2), rows, self.policy)), ["link"] * 4 + ["reject"])
+        changed = m.Data(data.master, tuple(replace(c, gold=0) for c in data.cases))
+        self.assertEqual(acts, list(m.route(changed, rows, self.policy, conservative=True)))
+
+    def test_guard_on_both_public_batches(self):
+        for split, expected in [("test", (False, 522, 463)), ("stress", (True, 710, 710))]:
+            data = m.synthetic(split)
+            metrics = m.policy_results(data, m.rank(data, self.coef), self.policy)
+            auto = metrics["switched"]
+            self.assertEqual((metrics["guard_active"], metrics["guard"]["cost"], auto["cost"]),
+                             expected)
+            self.assertEqual(metrics["guard"]["rejected"], 0)
+            self.assertEqual(auto["auto"] + auto["review"] + auto["rejected"], 800)
+
+    def test_repeat_families_disjoint_and_seeds_reproducible(self):
+        old = set().union(*m.families().values())
+        for group in ("test", "stress"):
+            first = m.synthetic(group, repeat_seed=2000)
+            self.assertEqual(first, m.synthetic(group, repeat_seed=2000))
+            self.assertNotEqual(first, m.synthetic(group, repeat_seed=3100))
+            new = {x.family for x in first.cases}
+            self.assertEqual(len(new), 140)
+            self.assertTrue(old.isdisjoint(new))
+            old |= new
+        with self.assertRaises(ValueError):
+            m.synthetic("train", repeat_seed=20)
+
+    def test_audit_without_replacement_before_joining_labels(self):
+        data = m.synthetic("stress")
+        rows = m.rank(data, self.coef)
+        blind = m.Data(data.master, tuple(replace(c, gold=None) for c in data.cases))
+        for strategy in ("score", "address", "uniform"):
+            groups = m.audit_groups(data, rows, self.policy, strategy)
+            self.assertEqual(groups, m.audit_groups(blind, rows, self.policy, strategy))
+            self.assertEqual(sum(map(len, groups)), 117)
+            sample = m.audit_pairs("stress", 20, strategy)
+            self.assertEqual(len({p["pair_id"] for p in sample}), 20)
+            self.assertEqual(sample[:5], m.audit_pairs("stress", 5, strategy))
+            self.assertTrue(all(m.decide(rows[int(x["pair_id"].split("-")[1])],
+                                         self.policy) == "link" for x in sample))
+            if strategy == "address":
+                self.assertTrue(all(not x["query"]["address"] for x in sample))
+            if strategy == "score":
+                self.assertEqual([x["score"] for x in sample], sorted(x["score"] for x in sample))
+        with self.assertRaises(ValueError):
+            m.audit_groups(data, rows, self.policy, "truth")
+
+    def test_exposure_is_a_tie_aware_expectation(self):
+        data = m.synthetic("stress")
+        rows = m.rank(data, self.coef)
+        stats = m.audit_exposure(data, rows, self.policy)
+        self.assertEqual((stats["approved"], stats["wrong"], stats["missing"],
+                          stats["in_missing"]), (117, 7, 27, 7))
+        self.assertAlmostEqual(stats["uniform"], 20 * 7 / 117)
+        self.assertAlmostEqual(stats["address"], 20 * 7 / 27)
+        self.assertAlmostEqual(stats["score"], 4.4074074)
+        with self.assertRaises(ValueError):
+            m.audit_exposure(data, rows, self.policy, budget=118)
+
 if __name__ == "__main__":
     unittest.main()
