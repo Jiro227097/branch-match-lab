@@ -1,4 +1,4 @@
-"""Optional Jev comparison on synthetic top pairs already routed to review.
+"""Experimental Jev comparison on synthetic referrals or accepted pairs.
 
 Dry run is the default. Real requests require --live, an explicit limit, and
 TYPESAFE_API_KEY. There is no network call in the ordinary linkage experiment.
@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 import time
 
-from match import review_pairs
+from match import Record, audit_pairs, normalize, review_pairs
 
 QUESTION = (
     "Do these records refer to the same physical branch? Allow script, spelling, "
@@ -96,11 +96,56 @@ def score(rows, key):
     }
 
 
+def audit_metrics(rows, flag):
+    """Counterfactual referrals on the identical queue. Never change a saved link."""
+    decisions = [(bool(flag(row)), row["truth"]) for row in rows]
+    return {
+        "flagged": sum(x for x, _ in decisions),
+        "wrong_links_flagged": sum(x and not y for x, y in decisions),
+        "correct_links_flagged": sum(x and y for x, y in decisions),
+        "wrong_links_left": sum(not x and not y for x, y in decisions),
+    }
+
+
+def summarize(rows, queue, prices):
+    # The audit population is already accepted by the local policy. The review
+    # population has no prior decision, so a wrong auto-link rate is undefined.
+    if not rows or len({r["pair_id"] for r in rows}) != len(rows):
+        raise ValueError("Empty or duplicated sample")
+    if len({r["model"] for r in rows}) != 1:
+        raise ValueError("Mixed models")
+    elapsed = sorted(r["elapsed_s"] for r in rows)
+    if not all(math.isfinite(v) and v >= 0 for v in elapsed):
+        raise ValueError("Invalid latency")
+    tokens = [sum(r["usage"][name] for r in rows)
+              for name in ("input_tokens", "output_tokens")]
+    estimate = None
+    if prices[0] is not None:
+        estimate = sum(n * p for n, p in zip(tokens, prices, strict=True)) / 1_000_000
+    result = dict(type="complete", model=rows[0]["model"], queue=queue,
+                  local=score(rows, "local"), jev=score(rows, "jev"),
+                  input_tokens=tokens[0], output_tokens=tokens[1],
+                  mean_s=sum(elapsed) / len(rows), p95_s=elapsed[math.ceil(.95*len(rows))-1],
+                  estimated_usd=estimate)
+    if queue != "review":
+        result["same_pairs"] = {
+            "jev_below_050": audit_metrics(rows, lambda r: r["jev"] < .5),
+            "no_address_agreement": audit_metrics(rows, lambda r: not r["addresses_match"]),
+            "local_below_095": audit_metrics(rows, lambda r: r["local"] < .95),
+        }
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", help="Make potentially billable TypeSafe requests")
     parser.add_argument("--limit", type=int, help="Maximum requests, 1 to 50. Required for live runs.")
     parser.add_argument("--split", choices=["validation", "test", "stress"], default="test")
+    parser.add_argument("--queue", choices=["review", "uniform", "score", "address"],
+                        default="review", help="Review queue or audit of the original auto-links")
+    parser.add_argument("--seed", type=int, default=3007, help="Tie-breaking for auto-link audits")
+    parser.add_argument("--input-per-million", type=float, help="USD per million input tokens")
+    parser.add_argument("--output-per-million", type=float, help="USD per million output tokens")
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--out", type=Path, default=Path("jev-run.jsonl"))
     args = parser.parse_args()
@@ -109,13 +154,23 @@ def main():
     n = 5 if args.limit is None else args.limit
     if not 1 <= n <= 50 or not args.model.strip():
         parser.error("Supply a model and limit 1..50")
-    pairs = list(review_pairs(split=args.split, limit=n))
+    prices = (args.input_per_million, args.output_per_million)
+    if prices != (None, None) and not all(
+        p is not None and math.isfinite(p) and p >= 0 for p in prices
+    ):
+        parser.error("Supply both nonnegative finite token rates, or neither")
+    if args.queue == "review":
+        pairs = list(review_pairs(split=args.split, limit=n))
+    else:
+        pairs = list(audit_pairs(args.split, n, args.queue, args.seed))
+        if len(pairs) != n:
+            raise ValueError("Insufficient auto-links for the requested audit")
     if not 1 <= len(pairs) <= n or len({r["pair_id"] for r in pairs}) != len(pairs):
         raise ValueError("Missing, duplicate or excess pairs")
     bodies = [json.dumps(request_body(r, args.model), ensure_ascii=False, sort_keys=True,
                          allow_nan=False).encode("utf-8") for r in pairs]
     if not args.live:
-        print(f"DRY RUN | {len(pairs)} proposed requests | 0 sent | no Jev metrics")
+        print(f"EXPERIMENTAL DRY RUN | {args.queue} | {len(pairs)} proposed requests | 0 sent | no Jev metrics")
         print(bodies[0].decode("utf-8"))
         return
     api_key = os.environ.get("TYPESAFE_API_KEY", "").strip()
@@ -127,12 +182,15 @@ def main():
             print(json.dumps(obj, ensure_ascii=False, allow_nan=False), file=out, flush=True)
 
         log({"type": "start", "split": args.split, "requested_model": args.model,
-             "pairs": len(pairs), "question": QUESTION})
+             "queue": args.queue, "audit_seed": args.seed if args.queue != "review" else None,
+             "usd_per_million": prices, "pairs": len(pairs), "question": QUESTION})
         for pair, body in zip(pairs, bodies):
             start = time.monotonic()
             model, p, usage = send(body, api_key)
             models.add(model)
-            row = dict(type="pair", pair_id=pair["pair_id"], local=pair["score"],
+            addresses = [normalize(Record(**pair[k])).address for k in ("query", "candidate")]
+            same_address = bool(addresses[0]) and addresses[0] == addresses[1]
+            row = dict(type="pair", addresses_match=same_address, pair_id=pair["pair_id"], local=pair["score"],
                        request_sha256=hashlib.sha256(body).hexdigest(), model=model,
                        jev=p, truth=pair["truth"], usage=usage,
                        elapsed_s=round(time.monotonic() - start, 3))
@@ -140,8 +198,7 @@ def main():
             if len(models) != 1:
                 raise ValueError("Model changed mid-run. No aggregate issued.")
             rows.append(row)
-        summary = dict(type="complete", model=rows[0]["model"],
-                       local=score(rows, "local"), jev=score(rows, "jev"))
+        summary = summarize(rows, args.queue, prices)
         log(summary)
         print(json.dumps(summary, indent=2))
 
